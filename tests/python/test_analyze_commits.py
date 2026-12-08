@@ -8,7 +8,7 @@ import pytest
 
 
 @pytest.fixture
-def repo(tmp_path):
+def git_repo(tmp_path):
     env = {
         **os.environ,
         "GIT_CONFIG_NOSYSTEM": "1",
@@ -28,24 +28,30 @@ def repo(tmp_path):
         )
 
     git("init", "-b", "main")
+    return tmp_path, env, git
+
+
+@pytest.fixture
+def range_repo(git_repo):
+    path, env, git = git_repo
     git("commit", "--allow-empty", "-m", "WIP: outside range")
     git("commit", "--allow-empty", "-m", "fix: x #1")
     git("switch", "--detach")
-    (tmp_path / ".mixed-pickles.toml").write_text(
+    (path / ".mixed-pickles.toml").write_text(
         "strict = true\nbranch = ['main']\n", encoding="utf-8"
     )
-    return tmp_path, env
+    return path, env
 
 
-def test_python_range_honors_strict_from_file_and_counts_failing_commits(repo):
-    path, _ = repo
+def test_python_range_honors_strict_from_file_and_counts_failing_commits(range_repo):
+    path, _ = range_repo
     with pytest.raises(RuntimeError, match=r"Found 1 commits? with validation issues"):
         mixed_pickles.analyze_commits(path=str(path), range="HEAD^..HEAD")
     mixed_pickles.analyze_commits(path=str(path), range="HEAD^..HEAD", strict=False)
 
 
-def test_installed_console_script_analyzes_the_selected_range(repo):
-    path, env = repo
+def test_installed_console_script_analyzes_the_selected_range(range_repo):
+    path, env = range_repo
     script = Path(sysconfig.get_path("scripts")) / (
         "mixed-pickles.exe" if os.name == "nt" else "mixed-pickles"
     )
@@ -65,58 +71,41 @@ def test_installed_console_script_analyzes_the_selected_range(repo):
 
 
 class TestAnalyzeCommits:
-    """Tests for the analyze_commits function."""
-
-    def test_limit_zero(self):
-        """Should handle limit of zero (no commits analyzed)."""
-        mixed_pickles.analyze_commits(limit=0)
-
-    def test_raises_when_short_commits_found(self):
-        """Should raise RuntimeError when validation issues are found."""
-        config = mixed_pickles.ValidationConfig(threshold=1000)
+    @pytest.fixture
+    def short_commit_scan(self, git_repo):
+        path, _, git = git_repo
+        git("commit", "--allow-empty", "-m", "fix: x #1")
+        config = mixed_pickles.ValidationConfig()
         config.set_severity(
             mixed_pickles.Validation.ShortCommit, mixed_pickles.Severity.Error
         )
-        with pytest.raises(RuntimeError, match="validation issues"):
-            mixed_pickles.analyze_commits(config=config)
+        return str(path), config
 
-    def test_raises_with_quiet_when_issues_found(self):
-        """Should still raise even in quiet mode when issues found."""
-        config = mixed_pickles.ValidationConfig(threshold=1000)
-        config.set_severity(
-            mixed_pickles.Validation.ShortCommit, mixed_pickles.Severity.Error
-        )
-        with pytest.raises(RuntimeError, match="validation issues"):
-            mixed_pickles.analyze_commits(quiet=True, config=config)
+    def test_limit_zero_skips_short_commit(self, short_commit_scan):
+        path, config = short_commit_scan
+        mixed_pickles.analyze_commits(path=path, limit=0, config=config)
 
-    def test_validates_missing_reference(self):
-        """Should detect commits missing issue references."""
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_short_commit_raises(self, short_commit_scan, quiet):
+        path, config = short_commit_scan
+        with pytest.raises(RuntimeError, match=r"Found 1 commits? with validation issues"):
+            mixed_pickles.analyze_commits(path=path, quiet=quiet, config=config)
+
+    @pytest.mark.parametrize("reference", ["", " #3"], ids=["missing", "present"])
+    def test_validates_missing_reference(self, git_repo, reference, capfd):
+        path, _, git = git_repo
+        git("commit", "--allow-empty", "-m", f"fix: handle timeout{reference}")
         config = mixed_pickles.ValidationConfig(threshold=0)
         config.set_severity(
             mixed_pickles.Validation.MissingReference, mixed_pickles.Severity.Error
         )
-        # Most real commits lack issue references, so this should raise
-        with pytest.raises(RuntimeError, match="validation issues"):
-            mixed_pickles.analyze_commits(limit=5, config=config)
-
-    def test_validates_with_multiple_error_types(self):
-        """Should detect commits based on configured error types."""
-        config = mixed_pickles.ValidationConfig(threshold=0)
-        config.set_severity(
-            mixed_pickles.Validation.MissingReference, mixed_pickles.Severity.Error
-        )
-        # Most real commits lack issue references, so this should raise
-        with pytest.raises(RuntimeError, match="validation issues"):
-            mixed_pickles.analyze_commits(limit=5, config=config)
-
-    def test_with_path_validates_commits(self):
-        """Should validate commits when using explicit path."""
-        config = mixed_pickles.ValidationConfig(threshold=0)
-        config.set_severity(
-            mixed_pickles.Validation.MissingReference, mixed_pickles.Severity.Error
-        )
-        with pytest.raises(RuntimeError, match="validation issues"):
-            mixed_pickles.analyze_commits(path=".", limit=5, config=config)
+        if reference:
+            mixed_pickles.analyze_commits(path=str(path), limit=1, config=config)
+            assert "Missing issue reference" not in capfd.readouterr().out
+        else:
+            with pytest.raises(RuntimeError, match=r"Found 1 commits? with validation issues"):
+                mixed_pickles.analyze_commits(path=str(path), limit=1, config=config)
+            assert "Missing issue reference" in capfd.readouterr().out
 
 
 class TestAnalyzeCommitsErrors:
