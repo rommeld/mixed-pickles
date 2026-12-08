@@ -19,6 +19,9 @@ pub enum ConfigError {
 
     #[error("invalid severity: '{0}' (valid: error, warning, info, ignore)")]
     InvalidSeverity(String),
+
+    #[error("multiple severity settings for {0}")]
+    DuplicateSeverity(&'static str),
 }
 
 const PYPROJECT_TOML: &str = "pyproject.toml";
@@ -41,30 +44,8 @@ pub struct ToolConfig {
     pub threshold: Option<usize>,
     pub strict: Option<bool>,
     pub disable: Vec<String>,
-    pub severity: Option<SeverityConfig>,
+    pub severity: toml::Table,
     pub branch: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(default)]
-pub struct SeverityConfig {
-    #[serde(alias = "short-commit")]
-    pub short: Option<String>,
-
-    #[serde(alias = "wip-commit")]
-    pub wip: Option<String>,
-
-    #[serde(alias = "missing-reference")]
-    pub reference: Option<String>,
-
-    #[serde(alias = "invalid-format")]
-    pub format: Option<String>,
-
-    #[serde(alias = "vague-language")]
-    pub vague: Option<String>,
-
-    #[serde(alias = "non-imperative")]
-    pub imperative: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +127,7 @@ mod tests {
         assert!(tool_config.threshold.is_none());
         assert!(tool_config.strict.is_none());
         assert!(tool_config.disable.is_empty());
-        assert!(tool_config.severity.is_none());
+        assert!(tool_config.severity.is_empty());
         assert!(tool_config.branch.is_empty());
     }
 
@@ -170,34 +151,11 @@ vague = "ignore"
         assert_eq!(tool_config.strict, Some(true));
         assert_eq!(tool_config.disable, vec!["format", "reference"]);
 
-        let severity = tool_config.severity.unwrap();
-        assert_eq!(severity.short, Some("error".to_string()));
-        assert_eq!(severity.wip, Some("error".to_string()));
-        assert_eq!(severity.vague, Some("ignore".to_string()));
-        assert!(severity.reference.is_none());
-    }
-
-    #[test]
-    fn test_parse_with_aliases() {
-        let toml_str = r#"
-[tool.mixed-pickles]
-disable = ["short-commit", "missing-reference"]
-
-[tool.mixed-pickles.severity]
-short-commit = "error"
-vague-language = "ignore"
-"#;
-        let config: PyProjectToml = toml::from_str(toml_str).unwrap();
-        let tool_config = config.tool.unwrap().mixed_pickles.unwrap();
-
-        assert_eq!(
-            tool_config.disable,
-            vec!["short-commit", "missing-reference"]
-        );
-
-        let severity = tool_config.severity.unwrap();
-        assert_eq!(severity.short, Some("error".to_string()));
-        assert_eq!(severity.vague, Some("ignore".to_string()));
+        let severity = tool_config.severity;
+        assert_eq!(severity["short"].as_str(), Some("error"));
+        assert_eq!(severity["wip"].as_str(), Some("error"));
+        assert_eq!(severity["vague"].as_str(), Some("ignore"));
+        assert!(!severity.contains_key("reference"));
     }
 
     #[test]
@@ -227,11 +185,9 @@ testpaths = ["tests"]
 severity = { short = "error", wip = "warning" }
 "#;
         let config: PyProjectToml = toml::from_str(toml_str).unwrap();
-        let tool_config = config.tool.unwrap().mixed_pickles.unwrap();
-        let severity = tool_config.severity.unwrap();
-
-        assert_eq!(severity.short, Some("error".to_string()));
-        assert_eq!(severity.wip, Some("warning".to_string()));
+        let severity = config.tool.unwrap().mixed_pickles.unwrap().severity;
+        assert_eq!(severity["short"].as_str(), Some("error"));
+        assert_eq!(severity["wip"].as_str(), Some("warning"));
     }
 
     #[test]
@@ -470,29 +426,5 @@ name = "test"
 
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), ConfigError::Io(_, _)));
-    }
-
-    #[test]
-    fn test_load_config_with_severity_overrides() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let path = temp_dir.path().join(".mixed-pickles.toml");
-        std::fs::write(
-            &path,
-            r#"
-[severity]
-short = "error"
-wip = "warning"
-reference = "ignore"
-"#,
-        )
-        .unwrap();
-
-        let config_file = ConfigFile::Dedicated(path);
-        let config = load_config(&config_file).unwrap();
-
-        let severity = config.severity.unwrap();
-        assert_eq!(severity.short, Some("error".to_string()));
-        assert_eq!(severity.wip, Some("warning".to_string()));
-        assert_eq!(severity.reference, Some("ignore".to_string()));
     }
 }

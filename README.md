@@ -281,6 +281,8 @@ An explicit `--config` path must point to a readable configuration file. In Pyth
 
 ### Available Validations
 
+Use the same names and aliases in CLI flags, the `disable` list, and the `severity` table.
+
 | Name | Aliases | Default | Description |
 |------|---------|---------|-------------|
 | `short` | `short-commit` | warning | Message below threshold |

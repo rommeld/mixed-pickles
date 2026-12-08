@@ -1,4 +1,17 @@
-use std::process::{Command, Output};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+
+fn lint_at(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_mixed-pickles"))
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-global-config"))
+        .args(args)
+        .output()
+        .unwrap()
+}
 
 struct Repo(tempfile::TempDir);
 
@@ -37,13 +50,7 @@ impl Repo {
     }
 
     fn lint(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mixed-pickles"))
-            .current_dir(self.0.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.0.path().join("no-global-config"))
-            .args(args)
-            .output()
-            .unwrap()
+        lint_at(self.0.path(), args)
     }
 
     fn config(&self, content: &str) {
@@ -158,10 +165,171 @@ fn detached_range_checks_only_selected_commits_and_overrides_configured_branches
 
 #[test]
 fn non_repository_is_not_a_branch_skip() {
-    let outside = Repo(tempfile::tempdir().unwrap());
-    let output = outside.lint(&["--no-config", "--branch", "main"]);
+    let outside = tempfile::tempdir().unwrap();
+    let output = lint_at(outside.path(), &["--no-config", "--branch", "main"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not a git repository"), "{stderr}");
     assert!(!stderr.contains("Skipping"), "{stderr}");
+}
+
+#[test]
+fn limit_and_threshold_flags_select_and_report_the_latest_commit() {
+    let repo = Repo::new();
+    repo.commit("fix: older subject #1");
+    repo.commit("fix: newest subject #2");
+    std::fs::create_dir(repo.0.path().join("src")).unwrap();
+
+    let output = repo.lint(&[
+        "--no-config",
+        "--path",
+        "src",
+        "-l",
+        "1",
+        "-t",
+        "40",
+        "--error=short",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Analyzed 1 commit of 2 total in src (threshold: 40 chars)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.starts_with("Commit ")
+            && line.ends_with(" by Fixture <fixture@example.test>")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "  Subject: \"fix: newest subject #2\""),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("older subject"), "{stdout}");
+    assert!(
+        stdout.contains("Summary: 1 commit with issues (1 error, 0 warnings)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn quiet_hides_clean_and_skipped_runs_but_reports_findings() {
+    let repo = Repo::new();
+    repo.commit("fix: x #1");
+    let findings = repo.lint(&["--no-config", "--quiet"]);
+    assert_eq!(findings.status.code(), Some(0), "{findings:?}");
+    assert!(String::from_utf8_lossy(&findings.stdout).contains("1 warning"));
+
+    for args in [
+        ["--no-config", "-q", "--threshold=1"],
+        ["--no-config", "-q", "--branch=other"],
+    ] {
+        let output = repo.lint(&args);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn explicit_file_and_cli_overrides_have_precedence() {
+    let repo = Repo::new();
+    repo.commit("fix: x #1");
+    repo.config("branch = ['other']\n");
+    std::fs::write(
+        repo.0.path().join("policy.toml"),
+        "threshold = 50\n[severity]\nshort = 'error'\n",
+    )
+    .unwrap();
+
+    let configured = repo.lint(&["--config", "policy.toml"]);
+    assert_eq!(configured.status.code(), Some(1), "{configured:?}");
+    assert!(String::from_utf8_lossy(&configured.stdout).contains("1 error"));
+
+    let overridden = repo.lint(&["--config", "policy.toml", "--threshold=1"]);
+    assert_eq!(overridden.status.code(), Some(0), "{overridden:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&overridden.stdout).trim(),
+        "Commit messages are adequately executed."
+    );
+
+    let branch = repo.lint(&["--branch=other", "--branch=main", "--strict"]);
+    assert_eq!(branch.status.code(), Some(1), "{branch:?}");
+    assert!(String::from_utf8_lossy(&branch.stdout).contains("1 error"));
+}
+
+#[test]
+fn invalid_cli_inputs_have_specific_errors() {
+    let repo = Repo::new();
+    for (flag, code, message) in [
+        ("--unknown-flag", 2, "unexpected argument"),
+        ("--limit=abc", 2, "invalid value"),
+        ("--threshold=abc", 2, "invalid value"),
+        ("--path=missing", 1, "does not exist"),
+        (
+            "--config=missing.toml",
+            1,
+            "failed to read config file 'missing.toml'",
+        ),
+        ("--error=bogus", 1, "unknown validation type"),
+        ("--disable=bogus", 1, "unknown validation type"),
+    ] {
+        let output = repo.lint(&[flag]);
+        assert_eq!(output.status.code(), Some(code), "{flag}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.to_lowercase().contains(message), "{flag}: {stderr}");
+        assert!(output.stdout.is_empty(), "{flag}: {output:?}");
+    }
+}
+
+#[test]
+fn validation_aliases_work_the_same_in_cli_and_toml() {
+    let repo = Repo::new();
+    repo.commit("feat: add account synchronization worker");
+    repo.config("[severity]\nref = 'error'\n");
+
+    for args in [&["--no-config", "--error=missing-reference"][..], &[]] {
+        let output = repo.lint(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 error"));
+    }
+
+    let disabled = repo.lint(&["--disable=missing-reference"]);
+    assert_eq!(disabled.status.code(), Some(0), "{disabled:?}");
+    assert!(!String::from_utf8_lossy(&disabled.stdout).contains("Missing issue reference"));
+}
+
+#[test]
+fn severity_flags_override_file_settings_and_each_other() {
+    let repo = Repo::new();
+    repo.commit("fix: x #1");
+    repo.config("[severity]\nshort = 'error'\n");
+
+    let warning = repo.lint(&["--warn=short"]);
+    assert_eq!(warning.status.code(), Some(0), "{warning:?}");
+    assert!(String::from_utf8_lossy(&warning.stdout).contains("0 errors, 1 warning"));
+
+    let ignored = repo.lint(&["--warn=short", "--ignore=short", "--strict", "--quiet"]);
+    assert_eq!(ignored.status.code(), Some(0), "{ignored:?}");
+    assert!(
+        ignored.stdout.is_empty() && ignored.stderr.is_empty(),
+        "{ignored:?}"
+    );
+}
+
+#[test]
+fn severity_aliases_cannot_assign_the_same_rule_twice() {
+    let repo = Repo::new();
+    repo.config("[severity]\nreference = 'error'\nmissing-reference = 'warning'\n");
+    let output = repo.lint(&[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("multiple severity settings for MissingReference")
+    );
 }

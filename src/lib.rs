@@ -31,49 +31,35 @@ pub use validation::Validation;
 #[derive(Parser, Debug)]
 #[command(name = "mixed-pickles")]
 #[command(about = "Lint Git commit messages")]
-#[command(after_help = "CONFIGURATION:
-    Settings can be specified in pyproject.toml under [tool.mixed-pickles]
-    or in a dedicated .mixed-pickles.toml file.
-
-    Example pyproject.toml:
-        [tool.mixed-pickles]
-        threshold = 50
-        disable = [\"format\", \"reference\"]
-        branch = [\"main\", \"develop\", \"release/*\"]
-
-        [tool.mixed-pickles.severity]
-        short = \"error\"
-        wip = \"warning\"
-
-    CLI arguments override configuration file settings.
-
-BRANCH FILTERING:
-    Use --branch to run validations only on specific branches.
-    Supports glob patterns: *, ?, **
-
-    Examples:
-        --branch main                   # Only on main branch
-        --branch main --branch develop  # On main or develop
-        --branch \"feature/*\"            # Any feature branch
-        --branch \"release/**\"           # Any nested release branch")]
+#[command(
+    after_help = "CLI flags override .mixed-pickles.toml or [tool.mixed-pickles] in pyproject.toml.\nConfiguration examples: https://github.com/rommeld/mixed-pickles#configuration"
+)]
 pub struct GitCLI {
+    /// Path within the repository (default: current directory).
     #[arg(long)]
     pub path: Option<PathBuf>,
+    /// Maximum number of commits to check.
     #[arg(short, long)]
     pub limit: Option<usize>,
     /// Check commits reachable from TIP but not BASE, regardless of configured branches.
     #[arg(long, value_name = "BASE..TIP", conflicts_with = "branch")]
     pub range: Option<String>,
+    /// Subject length threshold for the short-commit check.
     #[arg(short, long)]
     pub threshold: Option<usize>,
+    /// Suppress output unless the scan finds issues.
     #[arg(short, long)]
     pub quiet: bool,
+    /// Report these comma-separated validations as errors.
     #[arg(long, value_name = "VALIDATIONS")]
     pub error: Option<String>,
+    /// Report these comma-separated validations as warnings.
     #[arg(long, value_name = "VALIDATIONS")]
     pub warn: Option<String>,
+    /// Omit findings for these comma-separated validations.
     #[arg(long, value_name = "VALIDATIONS")]
     pub ignore: Option<String>,
+    /// Disable these comma-separated validations.
     #[arg(long, value_name = "VALIDATIONS")]
     pub disable: Option<String>,
     /// Treat warnings as errors
@@ -88,14 +74,12 @@ pub struct GitCLI {
     /// Ignore configuration file
     #[arg(long)]
     pub no_config: bool,
-    /// Only run validation on specified branches (supports glob patterns like "feature/*").
-    /// Can be specified multiple times.
+    /// Only check matching branches. Supports *, **, and ?. Repeat for multiple patterns.
     #[arg(long, value_name = "PATTERN")]
     pub branch: Vec<String>,
 }
 
 impl GitCLI {
-    /// Apply CLI argument overrides to an existing config.
     fn apply_cli_overrides(&self, config: &mut ValidationConfig) -> Result<(), CLIError> {
         if let Some(threshold) = self.threshold {
             config.threshold = threshold;
@@ -105,20 +89,16 @@ impl GitCLI {
                 .parse_and_disable(disables)
                 .map_err(CLIError::InvalidValidation)?;
         }
-        if let Some(ref errors) = self.error {
-            config
-                .parse_and_set(errors, Severity::Error)
-                .map_err(CLIError::InvalidValidation)?;
-        }
-        if let Some(ref warnings) = self.warn {
-            config
-                .parse_and_set(warnings, Severity::Warning)
-                .map_err(CLIError::InvalidValidation)?;
-        }
-        if let Some(ref ignores) = self.ignore {
-            config
-                .parse_and_set(ignores, Severity::Ignore)
-                .map_err(CLIError::InvalidValidation)?;
+        for (names, severity) in [
+            (&self.error, Severity::Error),
+            (&self.warn, Severity::Warning),
+            (&self.ignore, Severity::Ignore),
+        ] {
+            if let Some(names) = names {
+                config
+                    .parse_and_set(names, severity)
+                    .map_err(CLIError::InvalidValidation)?;
+            }
         }
         if !self.branch.is_empty() {
             config.branches = self.branch.clone();
