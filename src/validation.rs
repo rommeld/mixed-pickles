@@ -127,7 +127,7 @@ impl FromStr for Validation {
 }
 
 /// Severity level for validation findings.
-#[pyclass(eq, eq_int, from_py_object)]
+#[pyclass(eq, eq_int, skip_from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
@@ -446,8 +446,8 @@ impl ValidationConfig {
 
     /// Set the severity level for a validation type.
     #[pyo3(name = "set_severity")]
-    fn py_set_severity(&mut self, validation: Validation, severity: Severity) {
-        self.severities.insert(validation, severity);
+    fn py_set_severity(&mut self, validation: Validation, severity: PyRef<'_, Severity>) {
+        self.severities.insert(validation, *severity);
     }
 
     /// Get the severity level for a validation type.
