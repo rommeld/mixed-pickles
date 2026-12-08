@@ -6,7 +6,6 @@ use thiserror::Error;
 use crate::config::ConfigError;
 
 #[derive(Error, Debug)]
-#[allow(dead_code)]
 pub enum CLIError {
     #[error("Path '{0}' is not a git repository")]
     NotARepository(PathBuf),
@@ -14,6 +13,12 @@ pub enum CLIError {
     PathNotFound(PathBuf),
     #[error("Git command failed: {0}")]
     GitCommandFailed(String),
+    #[error("invalid commit range '{0}': expected BASE..TIP")]
+    InvalidRange(String),
+    #[error("revision '{0}' does not resolve to a commit")]
+    InvalidRevision(String),
+    #[error("could not compile branch pattern: {0}")]
+    BranchPattern(#[source] regex::Error),
     #[error("No commits found in repository")]
     NoCommitsFound,
     #[error("IO error: {0}")]

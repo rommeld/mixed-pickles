@@ -18,6 +18,8 @@ jobs:
     release:
         name: Create Release
         runs-on: ubuntu-latest
+        outputs:
+            tag: refs/tags/v${{ steps.bump-version.outputs.new_version }}
 
         permissions:
             contents: write
@@ -27,6 +29,7 @@ jobs:
               with:
                   fetch-depth: 0
                   token: ${{ secrets.GITHUB_TOKEN }}
+            - uses: dtolnay/rust-toolchain@stable
 
             - name: Check for unreleased changes
               id: check-unreleased
@@ -110,6 +113,7 @@ jobs:
 
                   # Update Cargo.toml
                   sed -i "s/^version = \"$CURRENT_VERSION\"/version = \"$NEW_VERSION\"/" Cargo.toml
+                  cargo update --workspace
 
             - name: Update CHANGELOG.md for release
               run: |
@@ -129,12 +133,12 @@ jobs:
                   git config user.name "github-actions[bot]"
                   git config user.email "github-actions[bot]@users.noreply.github.com"
 
-                  git add Cargo.toml CHANGELOG.md
+                  git add Cargo.toml Cargo.lock CHANGELOG.md
                   git commit -m "chore: bump version to $NEW_VERSION [skip ci]"
                   git tag -a "v$NEW_VERSION" -m "Release v$NEW_VERSION"
 
                   git push
-                  git push --tags
+                  git push origin "refs/tags/v$NEW_VERSION"
 
             - name: Generate release notes
               id: release-notes
@@ -172,4 +176,12 @@ jobs:
                   echo "**Version:** v$NEW_VERSION" >> $GITHUB_STEP_SUMMARY
                   echo "**Bump Type:** ${{ steps.bump-type.outputs.type }}" >> $GITHUB_STEP_SUMMARY
                   echo "" >> $GITHUB_STEP_SUMMARY
-                  echo "The release has been tagged and published." >> $GITHUB_STEP_SUMMARY
+                  echo "The GitHub release is ready. The publish job uploads the packages to PyPI." >> $GITHUB_STEP_SUMMARY
+
+    publish:
+        needs: release
+        uses: ./.github/workflows/publish.yml
+        with:
+            ref: ${{ needs.release.outputs.tag }}
+        secrets:
+            PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}

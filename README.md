@@ -52,6 +52,9 @@ mixed-pickles
 # Analyze last 10 commits
 mixed-pickles --limit 10
 
+# Analyze commits on HEAD that are not on origin/main
+mixed-pickles --range origin/main..HEAD
+
 # Analyze specific repo
 mixed-pickles --path /path/to/repo
 
@@ -129,7 +132,10 @@ mixed_pickles.analyze_commits(config=config)
 # Fetch commits for custom processing
 commits = mixed_pickles.fetch_commits(limit=5)
 for commit in commits:
-    print(f"{commit.short_hash}: {commit.message}")
+    print(f"{commit.hash[:7]}: {commit.subject}")
+
+# Check a range even when HEAD is detached
+mixed_pickles.analyze_commits(range="origin/main..HEAD")
 ```
 
 ### Pre-commit Hook
@@ -142,7 +148,10 @@ repos:
     hooks:
       - id: mixed-pickles
         name: Validate commit messages
-        entry: mixed-pickles
+        entry: >-
+          sh -c 'if [ -n "$PRE_COMMIT_FROM_REF" ] && [ -n "$PRE_COMMIT_TO_REF" ]; then
+          exec mixed-pickles --range "$PRE_COMMIT_FROM_REF..$PRE_COMMIT_TO_REF";
+          else exec mixed-pickles; fi'
         language: python
         additional_dependencies: [mixed-pickles]
         always_run: true
@@ -150,20 +159,7 @@ repos:
         stages: [pre-push]
 ```
 
-With uv, you can also run it directly:
-
-```yaml
-repos:
-  - repo: local
-    hooks:
-      - id: mixed-pickles
-        name: Validate commit messages
-        entry: uv run mixed-pickles
-        language: system
-        always_run: true
-        pass_filenames: false
-        stages: [pre-push]
-```
+Install the hook with `pre-commit install --hook-type pre-push`. When pre-commit supplies both refs, the hook checks that range. When it supplies neither, such as a push of the entire history, the hook checks the current checkout using the configured branch filters.
 
 ### CI/CD Integration
 
@@ -184,9 +180,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # Full history for commit analysis
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
       - run: pip install mixed-pickles
-      - run: mixed-pickles --strict --quiet
+      - run: mixed-pickles --strict --quiet --range "$BASE..$TIP"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TIP: ${{ github.event.pull_request.head.sha }}
 ```
 
 #### GitLab CI
@@ -197,10 +197,12 @@ Add to your `.gitlab-ci.yml`:
 lint-commits:
   stage: lint
   image: python:3.12
+  variables:
+    GIT_DEPTH: "0"
   before_script:
     - pip install mixed-pickles
   script:
-    - mixed-pickles --strict --quiet
+    - mixed-pickles --strict --quiet --range "$CI_MERGE_REQUEST_DIFF_BASE_SHA..${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}"
   rules:
     - if: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"
     - if: $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "develop"
@@ -212,10 +214,12 @@ lint-commits:
 | ------------------ | -------------------------------------------- |
 | `--path <PATH>`    | Repository path (default: current directory) |
 | `--limit <N>`      | Max commits to analyze                       |
+| `--range <BASE..TIP>` | Check commits reachable from `TIP` but not `BASE`. Overrides configured branches. |
 | `--threshold <N>`  | Minimum message length (default: 30)         |
 | `--branch <PATTERN>` | Only validate on matching branches (repeatable, supports globs) |
 | `--quiet`, `-q`    | Suppress output unless issues found          |
 | `--strict`         | Treat warnings as errors                     |
+| `--no-strict`      | Treat warnings as warnings, even if the config enables strict mode |
 | `--error <LIST>`   | Validations to treat as errors               |
 | `--warn <LIST>`    | Validations to treat as warnings             |
 | `--ignore <LIST>`  | Validations to skip reporting                |
@@ -225,6 +229,8 @@ lint-commits:
 
 Validation aliases for CLI: `short`, `ref`, `format`, `vague`, `wip`, `imperative`
 
+Both endpoints of `--range` must resolve to commits in the local repository. You cannot combine `--range` with `--branch`.
+
 ## Configuration
 
 Configure mixed-pickles via `pyproject.toml` for project-specific settings:
@@ -233,6 +239,9 @@ Configure mixed-pickles via `pyproject.toml` for project-specific settings:
 [tool.mixed-pickles]
 # Minimum commit message length (default: 30)
 threshold = 50
+
+# Treat warnings as errors (default: false)
+strict = true
 
 # Only validate on specific branches (supports glob patterns)
 # Empty = validate on all branches (default)
@@ -268,7 +277,11 @@ Settings are applied in this order (later overrides earlier):
 2. **Config file** - `pyproject.toml` or `.mixed-pickles.toml`
 3. **CLI arguments** - Command-line flags
 
+An explicit `--config` path must point to a readable configuration file. In Python, `strict=True` or `strict=False` overrides the supplied or discovered config. Omit `strict` to use the config value.
+
 ### Available Validations
+
+Use the same names and aliases in CLI flags, the `disable` list, and the `severity` table.
 
 | Name | Aliases | Default | Description |
 |------|---------|---------|-------------|
@@ -303,7 +316,7 @@ Run validations only on specific branches. Useful for CI/CD pipelines where you 
 ### Behavior
 
 - **Empty `branch`**: Validates on all branches (default)
-- **Detached HEAD**: Validation is skipped
+- **Detached HEAD**: Validation is skipped when branch filters are configured. Use `--range` to run regardless of those filters.
 - **Non-matching branch**: Validation is skipped (exits successfully)
 
 ## Contributing

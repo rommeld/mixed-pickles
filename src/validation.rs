@@ -1,6 +1,6 @@
 //! Validation types and logic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -8,7 +8,8 @@ use std::sync::LazyLock;
 use pyo3::prelude::*;
 use regex::Regex;
 
-use crate::config::{ConfigError, SeverityConfig, ToolConfig};
+use crate::commit::Commit;
+use crate::config::{ConfigError, ConfigFile, ToolConfig, load_config};
 
 static REFERENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(#\d+|gh-\d+|[A-Z]{2,}-\d+)").expect("Invalid reference regex")
@@ -35,7 +36,7 @@ static NON_IMPERATIVE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Validation types for commit analysis.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Validation {
     /// Commit message is too short.
@@ -111,20 +112,22 @@ impl FromStr for Validation {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        match s.to_ascii_lowercase().replace('-', "").as_str() {
             "shortcommit" | "short" => Ok(Validation::ShortCommit),
             "missingreference" | "reference" | "ref" => Ok(Validation::MissingReference),
             "invalidformat" | "format" => Ok(Validation::InvalidFormat),
             "vaguelanguage" | "vague" => Ok(Validation::VagueLanguage),
             "wipcommit" | "wip" => Ok(Validation::WipCommit),
             "nonimperative" | "imperative" => Ok(Validation::NonImperative),
-            _ => Err(format!("Unknown validation type: {}", s)),
+            _ => Err(format!(
+                "unknown validation type: {s} (valid: short, wip, reference, format, vague, imperative)"
+            )),
         }
     }
 }
 
 /// Severity level for validation findings.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, skip_from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
@@ -147,9 +150,8 @@ impl FromStr for Severity {
     }
 }
 
-#[pymethods]
 impl Severity {
-    fn __str__(&self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Severity::Error => "error",
             Severity::Warning => "warning",
@@ -157,25 +159,22 @@ impl Severity {
             Severity::Ignore => "ignore",
         }
     }
+}
+
+#[pymethods]
+impl Severity {
+    fn __str__(&self) -> &'static str {
+        self.as_str()
+    }
 
     fn __repr__(&self) -> String {
-        match self {
-            Severity::Error => "Severity.Error".to_string(),
-            Severity::Warning => "Severity.Warning".to_string(),
-            Severity::Info => "Severity.Info".to_string(),
-            Severity::Ignore => "Severity.Ignore".to_string(),
-        }
+        format!("Severity.{self:?}")
     }
 }
 
 impl fmt::Display for Severity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Severity::Error => write!(f, "error"),
-            Severity::Warning => write!(f, "warning"),
-            Severity::Info => write!(f, "info"),
-            Severity::Ignore => write!(f, "ignore"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -185,17 +184,8 @@ pub struct Finding {
     pub severity: Severity,
 }
 
-impl Finding {
-    pub fn new(validation: Validation, severity: Severity) -> Self {
-        Self {
-            validation,
-            severity,
-        }
-    }
-}
-
 /// Configure which validations run and their severity levels.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ValidationConfig {
     severities: HashMap<Validation, Severity>,
@@ -215,6 +205,8 @@ pub struct ValidationConfig {
     pub check_imperative: bool,
     #[pyo3(get, set)]
     pub branches: Vec<String>,
+    #[pyo3(get, set)]
+    pub strict: bool,
 }
 
 impl Default for ValidationConfig {
@@ -236,6 +228,7 @@ impl Default for ValidationConfig {
             check_wip: true,
             check_imperative: true,
             branches: Vec::new(),
+            strict: false,
         }
     }
 }
@@ -243,6 +236,14 @@ impl Default for ValidationConfig {
 impl ValidationConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn load(file: Option<ConfigFile>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+        if let Some(file) = file {
+            config.apply_file_config(&load_config(&file)?)?;
+        }
+        Ok(config)
     }
 
     pub fn with_threshold(threshold: usize) -> Self {
@@ -328,20 +329,12 @@ impl ValidationConfig {
     }
 
     pub fn parse_and_disable(&mut self, validations: &str) -> Result<(), String> {
-        for name in validations.split(',') {
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            match name.to_lowercase().as_str() {
-                "shortcommit" | "short" => self.check_short = false,
-                "missingreference" | "reference" | "ref" => self.require_issue_ref = false,
-                "invalidformat" | "format" => self.require_conventional_format = false,
-                "vaguelanguage" | "vague" => self.check_vague_language = false,
-                "wipcommit" | "wip" => self.check_wip = false,
-                "nonimperative" | "imperative" => self.check_imperative = false,
-                _ => return Err(format!("Unknown validation type: {}", name)),
-            }
+        for name in validations
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            self.disable(name.parse()?);
         }
         Ok(())
     }
@@ -351,13 +344,33 @@ impl ValidationConfig {
         if let Some(threshold) = config.threshold {
             self.threshold = threshold;
         }
-
-        for name in &config.disable {
-            self.disable_validation(name)?;
+        if let Some(strict) = config.strict {
+            self.strict = strict;
         }
 
-        if let Some(ref severity_config) = config.severity {
-            self.apply_severity_config(severity_config)?;
+        for name in &config.disable {
+            self.disable(
+                name.parse()
+                    .map_err(|_| ConfigError::InvalidValidation(name.clone()))?,
+            );
+        }
+
+        let mut overridden = HashSet::new();
+        for (name, value) in &config.severity {
+            // Older versions ignored unknown severity keys.
+            let Ok(validation) = name.parse::<Validation>() else {
+                continue;
+            };
+            if !overridden.insert(validation.clone()) {
+                return Err(ConfigError::DuplicateSeverity(validation.name()));
+            }
+            let value = value
+                .as_str()
+                .ok_or_else(|| ConfigError::InvalidSeverity(value.to_string()))?;
+            let severity = value
+                .parse()
+                .map_err(|_| ConfigError::InvalidSeverity(value.into()))?;
+            self.severities.insert(validation, severity);
         }
 
         if !config.branch.is_empty() {
@@ -367,46 +380,15 @@ impl ValidationConfig {
         Ok(())
     }
 
-    fn disable_validation(&mut self, name: &str) -> Result<(), ConfigError> {
-        match name.to_lowercase().replace('-', "").as_str() {
-            "shortcommit" | "short" => self.check_short = false,
-            "missingreference" | "reference" | "ref" => self.require_issue_ref = false,
-            "invalidformat" | "format" => self.require_conventional_format = false,
-            "vaguelanguage" | "vague" => self.check_vague_language = false,
-            "wipcommit" | "wip" => self.check_wip = false,
-            "nonimperative" | "imperative" => self.check_imperative = false,
-            _ => return Err(ConfigError::InvalidValidation(name.to_string())),
+    fn disable(&mut self, validation: Validation) {
+        match validation {
+            Validation::ShortCommit => self.check_short = false,
+            Validation::MissingReference => self.require_issue_ref = false,
+            Validation::InvalidFormat => self.require_conventional_format = false,
+            Validation::VagueLanguage => self.check_vague_language = false,
+            Validation::WipCommit => self.check_wip = false,
+            Validation::NonImperative => self.check_imperative = false,
         }
-        Ok(())
-    }
-
-    fn apply_severity_config(&mut self, config: &SeverityConfig) -> Result<(), ConfigError> {
-        let mappings: [(&Option<String>, Validation); 6] = [
-            (&config.short, Validation::ShortCommit),
-            (&config.wip, Validation::WipCommit),
-            (&config.reference, Validation::MissingReference),
-            (&config.format, Validation::InvalidFormat),
-            (&config.vague, Validation::VagueLanguage),
-            (&config.imperative, Validation::NonImperative),
-        ];
-
-        for (severity_opt, validation) in mappings {
-            if let Some(s) = severity_opt {
-                self.set_severity_from_str(validation, s)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn set_severity_from_str(
-        &mut self,
-        validation: Validation,
-        severity_str: &str,
-    ) -> Result<(), ConfigError> {
-        let severity = Severity::from_str(severity_str)
-            .map_err(|_| ConfigError::InvalidSeverity(severity_str.to_string()))?;
-        self.severities.insert(validation, severity);
-        Ok(())
     }
 }
 
@@ -423,6 +405,7 @@ impl ValidationConfig {
     ///     check_wip: Check for WIP/fixup commits (default: True)
     ///     check_imperative: Check for imperative mood (default: True)
     ///     branches: Branch patterns to filter validation (default: empty = all branches)
+    ///     strict: Treat warnings as errors (default: False)
     #[new]
     #[pyo3(signature = (
         threshold=30,
@@ -432,7 +415,8 @@ impl ValidationConfig {
         check_vague_language=true,
         check_wip=true,
         check_imperative=true,
-        branches=None
+        branches=None,
+        strict=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -444,6 +428,7 @@ impl ValidationConfig {
         check_wip: bool,
         check_imperative: bool,
         branches: Option<Vec<String>>,
+        strict: bool,
     ) -> Self {
         Self {
             threshold,
@@ -454,14 +439,15 @@ impl ValidationConfig {
             check_wip,
             check_imperative,
             branches: branches.unwrap_or_default(),
+            strict,
             ..Default::default()
         }
     }
 
     /// Set the severity level for a validation type.
     #[pyo3(name = "set_severity")]
-    fn py_set_severity(&mut self, validation: Validation, severity: Severity) {
-        self.severities.insert(validation, severity);
+    fn py_set_severity(&mut self, validation: Validation, severity: PyRef<'_, Severity>) {
+        self.severities.insert(validation, *severity);
     }
 
     /// Get the severity level for a validation type.
@@ -482,25 +468,8 @@ impl ValidationConfig {
     ///     RuntimeError: If the file cannot be read or parsed
     #[staticmethod]
     fn from_file(path: String) -> PyResult<Self> {
-        use crate::config::{ConfigFile, load_config};
-        use std::path::PathBuf;
-
-        let path_buf = PathBuf::from(&path);
-        let config_file = if path.ends_with("pyproject.toml") {
-            ConfigFile::PyProjectToml(path_buf)
-        } else {
-            ConfigFile::Dedicated(path_buf)
-        };
-
-        let file_config = load_config(&config_file)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-
-        let mut config = Self::default();
-        config
-            .apply_file_config(&file_config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-
-        Ok(config)
+        Self::load(Some(ConfigFile::from_path(path.into())))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Discover and load configuration from a directory.
@@ -519,7 +488,7 @@ impl ValidationConfig {
     #[staticmethod]
     #[pyo3(signature = (path=None))]
     fn discover(path: Option<String>) -> PyResult<Self> {
-        use crate::config::{find_config_file, load_config};
+        use crate::config::find_config_file;
         use std::path::Path;
 
         let start_dir = path
@@ -527,37 +496,27 @@ impl ValidationConfig {
             .map(|p| Path::new(p.as_str()))
             .unwrap_or(Path::new("."));
 
-        let mut config = Self::default();
-
-        if let Some(config_file) = find_config_file(start_dir) {
-            let file_config = load_config(&config_file)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-            config
-                .apply_file_config(&file_config)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        }
-
-        Ok(config)
+        Self::load(find_config_file(start_dir))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "ValidationConfig(threshold={}, require_issue_ref={}, require_conventional_format={}, check_vague_language={}, check_wip={}, check_imperative={}, branches={:?})",
+            "ValidationConfig(threshold={}, require_issue_ref={}, require_conventional_format={}, check_vague_language={}, check_wip={}, check_imperative={}, branches={:?}, strict={})",
             self.threshold,
             self.require_issue_ref,
             self.require_conventional_format,
             self.check_vague_language,
             self.check_wip,
             self.check_imperative,
-            self.branches
+            self.branches,
+            self.strict
         )
     }
 }
 
-#[pymethods]
 impl Validation {
-    /// Human-readable description of this validation type.
-    fn __str__(&self) -> &'static str {
+    fn description(&self) -> &'static str {
         match self {
             Validation::ShortCommit => "Short commit message",
             Validation::MissingReference => "Missing issue reference (e.g., #123)",
@@ -567,35 +526,22 @@ impl Validation {
             Validation::NonImperative => "Non-imperative mood (use 'Add' not 'Added')",
         }
     }
+}
+
+#[pymethods]
+impl Validation {
+    fn __str__(&self) -> &'static str {
+        self.description()
+    }
 
     fn __repr__(&self) -> String {
-        match self {
-            Validation::ShortCommit => "Validation.ShortCommit".to_string(),
-            Validation::MissingReference => "Validation.MissingReference".to_string(),
-            Validation::InvalidFormat => "Validation.InvalidFormat".to_string(),
-            Validation::VagueLanguage => "Validation.VagueLanguage".to_string(),
-            Validation::WipCommit => "Validation.WipCommit".to_string(),
-            Validation::NonImperative => "Validation.NonImperative".to_string(),
-        }
+        format!("Validation.{}", self.name())
     }
 }
 
 impl fmt::Display for Validation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Validation::ShortCommit => write!(f, "Short commit message"),
-            Validation::MissingReference => write!(f, "Missing issue reference (e.g., #123)"),
-            Validation::InvalidFormat => write!(f, "Invalid format (expected: type: description)"),
-            Validation::VagueLanguage => {
-                write!(f, "Vague language (e.g., 'fix bug', 'update code')")
-            }
-            Validation::WipCommit => {
-                write!(f, "Work-in-progress commit (e.g., 'WIP', 'fixup!')")
-            }
-            Validation::NonImperative => {
-                write!(f, "Non-imperative mood (use 'Add' not 'Added')")
-            }
-        }
+        f.write_str(self.description())
     }
 }
 
@@ -620,29 +566,6 @@ pub fn find_non_imperative(subject: &str) -> Option<&str> {
         .captures(subject)
         .and_then(|caps| caps.get(1))
         .map(|m| m.as_str())
-}
-
-fn check_short(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if !config.check_short {
-        return None;
-    }
-    if subject.len() <= config.threshold {
-        let severity = config.get_severity(&Validation::ShortCommit);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::ShortCommit, severity));
-        }
-    }
-    None
-}
-
-fn check_issue_reference(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if !has_reference(subject) {
-        let severity = config.get_severity(&Validation::MissingReference);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::MissingReference, severity));
-        }
-    }
-    None
 }
 
 fn suggest_commit_type(subject: &str) -> &'static str {
@@ -700,26 +623,6 @@ fn suggest_commit_type(subject: &str) -> &'static str {
     "feat"
 }
 
-fn check_conventional_format(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if !has_conventional_format(subject) {
-        let severity = config.get_severity(&Validation::InvalidFormat);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::InvalidFormat, severity));
-        }
-    }
-    None
-}
-
-fn check_vague(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if find_vague_language(subject).is_some() {
-        let severity = config.get_severity(&Validation::VagueLanguage);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::VagueLanguage, severity));
-        }
-    }
-    None
-}
-
 fn get_wip_suggestion(subject: &str) -> String {
     let lower = subject.to_lowercase();
 
@@ -739,16 +642,6 @@ fn get_wip_suggestion(subject: &str) -> String {
         return "Remove marker when ready: git commit --amend".to_string();
     }
     "Finalize before merging: git commit --amend".to_string()
-}
-
-fn check_wip(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if is_wip_commit(subject) {
-        let severity = config.get_severity(&Validation::WipCommit);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::WipCommit, severity));
-        }
-    }
-    None
 }
 
 static IMPERATIVE_MAP: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
@@ -824,96 +717,69 @@ fn to_imperative(word: &str) -> String {
         .unwrap_or_else(|| word.to_string())
 }
 
-fn check_imperative(subject: &str, config: &ValidationConfig) -> Option<Finding> {
-    if find_non_imperative(subject).is_some() {
-        let severity = config.get_severity(&Validation::NonImperative);
-        if severity != Severity::Ignore {
-            return Some(Finding::new(Validation::NonImperative, severity));
-        }
-    }
-    None
-}
+impl Validation {
+    const REPORT_ORDER: [Self; 6] = [
+        Self::WipCommit,
+        Self::ShortCommit,
+        Self::VagueLanguage,
+        Self::MissingReference,
+        Self::InvalidFormat,
+        Self::NonImperative,
+    ];
 
-use crate::commit::Commit;
+    fn check(self, commit: &Commit, config: &ValidationConfig) -> Option<Finding> {
+        let severity = match config.get_severity(&self) {
+            Severity::Ignore => return None,
+            Severity::Warning if config.strict => Severity::Error,
+            severity => severity,
+        };
+        let subject = commit.subject();
+        let violated = match self {
+            Self::WipCommit => config.check_wip && is_wip_commit(subject),
+            Self::ShortCommit => config.check_short && commit.is_short(config.threshold),
+            Self::VagueLanguage => {
+                config.check_vague_language && find_vague_language(subject).is_some()
+            }
+            Self::MissingReference => config.require_issue_ref && !has_reference(subject),
+            Self::InvalidFormat => {
+                config.require_conventional_format && !has_conventional_format(subject)
+            }
+            Self::NonImperative => {
+                config.check_imperative && find_non_imperative(subject).is_some()
+            }
+        };
+        violated.then_some(Finding {
+            validation: self,
+            severity,
+        })
+    }
+}
 
 /// Validate a commit against enabled checks.
-///
-/// Priority rules:
-/// - WIP suppresses ShortCommit and VagueLanguage
-/// - ShortCommit suppresses NonImperative
 pub fn validate_commit(commit: &Commit, config: &ValidationConfig) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let subject = &commit.subject;
-
-    let is_wip = config.check_wip && is_wip_commit(subject);
-    if is_wip && let Some(f) = check_wip(subject, config) {
-        findings.push(f);
-    }
-
-    let is_short = !is_wip && subject.len() <= config.threshold;
-    if !is_wip {
-        if let Some(f) = check_short(subject, config) {
-            findings.push(f);
-        }
-        if config.check_vague_language
-            && let Some(f) = check_vague(subject, config)
-        {
-            findings.push(f);
-        }
-    }
-
-    if config.require_issue_ref
-        && let Some(f) = check_issue_reference(subject, config)
-    {
-        findings.push(f);
-    }
-
-    if config.require_conventional_format
-        && let Some(f) = check_conventional_format(subject, config)
-    {
-        findings.push(f);
-    }
-
-    if config.check_imperative
-        && !is_short
-        && let Some(f) = check_imperative(subject, config)
-    {
-        findings.push(f);
-    }
-
-    findings
+    Validation::REPORT_ORDER
+        .into_iter()
+        .filter_map(|rule| rule.check(commit, config))
+        .collect()
 }
 
-/// A commit paired with its validation findings.
-#[derive(Debug)]
-pub struct ValidationResult<'a> {
-    pub commit: &'a Commit,
+/// Findings for a commit at a specific position in the scan.
+pub(crate) struct CommitFindings {
+    pub index: usize,
     pub findings: Vec<Finding>,
 }
 
-impl<'a> ValidationResult<'a> {
-    pub fn has_errors(&self) -> bool {
-        self.findings.iter().any(|f| f.severity == Severity::Error)
-    }
-
-    pub fn has_warnings(&self) -> bool {
-        self.findings
-            .iter()
-            .any(|f| f.severity == Severity::Warning)
-    }
-}
-
-pub fn validate_commits<'a>(
-    commits: &'a [Commit],
+pub(crate) fn validate_commits(
+    commits: &[Commit],
     config: &ValidationConfig,
-) -> Vec<ValidationResult<'a>> {
+) -> Vec<CommitFindings> {
     commits
         .iter()
-        .map(|commit| ValidationResult {
-            commit,
-            findings: validate_commit(commit, config),
+        .enumerate()
+        .filter_map(|(index, commit)| {
+            let findings = validate_commit(commit, config);
+            (!findings.is_empty()).then_some(CommitFindings { index, findings })
         })
-        .filter(|result| !result.findings.is_empty())
         .collect()
 }
 
@@ -1274,7 +1140,7 @@ mod tests {
             ValidationConfig::with_threshold(threshold)
         }
 
-        fn has_validation(result: &ValidationResult, validation: Validation) -> bool {
+        fn has_validation(result: &CommitFindings, validation: Validation) -> bool {
             result.findings.iter().any(|f| f.validation == validation)
         }
 
@@ -1461,9 +1327,9 @@ mod tests {
             assert!(wip_finding.is_some());
             assert_eq!(wip_finding.unwrap().severity, Severity::Error);
 
-            // WIP commits suppress ShortCommit check (priority rule)
+            // WIP commits are also checked for length.
             assert!(
-                !wip_findings
+                wip_findings
                     .iter()
                     .any(|f| f.validation == Validation::ShortCommit)
             );
@@ -1508,7 +1374,6 @@ mod tests {
 
     mod apply_file_config_tests {
         use super::*;
-        use crate::config::{SeverityConfig, ToolConfig};
 
         #[test]
         fn applies_threshold() {
@@ -1539,15 +1404,10 @@ mod tests {
         #[test]
         fn applies_severity_overrides() {
             let mut config = ValidationConfig::default();
-            let file_config = ToolConfig {
-                severity: Some(SeverityConfig {
-                    short: Some("error".to_string()),
-                    wip: Some("warning".to_string()),
-                    reference: Some("ignore".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let file_config = toml::from_str(
+                "severity = { short = 'error', wip = 'warning', reference = 'ignore' }",
+            )
+            .unwrap();
 
             config.apply_file_config(&file_config).unwrap();
             assert_eq!(
@@ -1596,13 +1456,7 @@ mod tests {
         #[test]
         fn rejects_invalid_severity() {
             let mut config = ValidationConfig::default();
-            let file_config = ToolConfig {
-                severity: Some(SeverityConfig {
-                    short: Some("critical".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
+            let file_config = toml::from_str("severity = { short = 'critical' }").unwrap();
 
             let result = config.apply_file_config(&file_config);
             assert!(result.is_err());
@@ -1619,15 +1473,13 @@ mod tests {
                 threshold: Some(75),
                 strict: Some(true),
                 disable: vec!["format".to_string()],
-                severity: Some(SeverityConfig {
-                    short: Some("error".to_string()),
-                    ..Default::default()
-                }),
+                severity: toml::from_str("short = 'error'").unwrap(),
                 branch: vec!["main".to_string()],
             };
 
             config.apply_file_config(&file_config).unwrap();
             assert_eq!(config.threshold, 75);
+            assert!(config.strict);
             assert!(!config.require_conventional_format);
             assert_eq!(
                 config.get_severity(&Validation::ShortCommit),

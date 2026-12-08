@@ -1,42 +1,18 @@
-//! Branch detection and pattern matching.
+//! Branch glob matching.
 
-use std::path::PathBuf;
-use std::process::Command;
+use regex::Regex;
 
 use crate::error::CLIError;
-
-/// Get the current git branch name.
-/// Returns None only if in detached HEAD state.
-pub fn get_current_branch(repo_path: Option<&PathBuf>) -> Result<Option<String>, CLIError> {
-    let mut command = Command::new("git");
-
-    if let Some(path) = repo_path {
-        command.current_dir(path);
-    }
-
-    let output = command.args(["symbolic-ref", "--short", "HEAD"]).output()?;
-
-    if output.status.success() {
-        let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        return Ok(Some(branch));
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("not a symbolic ref") {
-        return Ok(None);
-    }
-
-    Err(CLIError::GitCommandFailed(stderr.trim().to_string()))
-}
 
 /// Check if a branch name matches any of the given patterns.
 /// Supports glob patterns like "feature/*", "release-*", etc.
 /// Returns true if patterns is empty (matches all branches).
-pub fn matches_any_pattern(branch: &str, patterns: &[String]) -> bool {
-    if patterns.is_empty() {
-        return true;
+pub fn matches_any_pattern(branch: &str, patterns: &[String]) -> Result<bool, CLIError> {
+    let mut matched = patterns.is_empty();
+    for pattern in patterns {
+        matched |= glob_match(pattern, branch)?;
     }
-    patterns.iter().any(|pattern| glob_match(pattern, branch))
+    Ok(matched)
 }
 
 /// Check if a branch name matches a glob pattern.
@@ -45,77 +21,29 @@ pub fn matches_any_pattern(branch: &str, patterns: &[String]) -> bool {
 /// - Single wildcard: "feature/*" matches "feature/login" (not "feature/a/b")
 /// - Double wildcard: "feature/**" matches "feature/a/b/c"
 /// - Single char: "release-?" matches "release-1"
-fn glob_match(pattern: &str, text: &str) -> bool {
-    glob_match_impl(pattern.as_bytes(), text.as_bytes())
-}
-
-fn glob_match_impl(pattern: &[u8], text: &[u8]) -> bool {
-    let mut p_idx = 0;
-    let mut t_idx = 0;
-    let mut star_p_idx: Option<usize> = None;
-    let mut star_t_idx: Option<usize> = None;
-    let mut double_star = false;
-
-    while t_idx < text.len() {
-        if p_idx < pattern.len() {
-            match pattern[p_idx] {
-                b'*' => {
-                    // Check for **
-                    if p_idx + 1 < pattern.len() && pattern[p_idx + 1] == b'*' {
-                        double_star = true;
-                        p_idx += 2;
-                    } else {
-                        double_star = false;
-                        p_idx += 1;
-                    }
-                    star_p_idx = Some(p_idx);
-                    star_t_idx = Some(t_idx);
-                    continue;
-                }
-                b'?'
-                    // ? matches any single character except /
-                    if text[t_idx] != b'/' => {
-                        p_idx += 1;
-                        t_idx += 1;
-                        continue;
-                    }
-                c if c == text[t_idx] => {
-                    p_idx += 1;
-                    t_idx += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        // Mismatch - try to use star backtracking
-        if let (Some(sp), Some(st)) = (star_p_idx, star_t_idx) {
-            // For single *, don't match past /
-            if !double_star && text[st] == b'/' {
-                return false;
-            }
-            p_idx = sp;
-            star_t_idx = Some(st + 1);
-            t_idx = st + 1;
-        } else {
-            return false;
+fn glob_match(pattern: &str, text: &str) -> Result<bool, CLIError> {
+    let mut regex = String::from(r"\A");
+    let mut tokens = pattern.char_indices().peekable();
+    while let Some((start, token)) = tokens.next() {
+        match token {
+            '*' if tokens.next_if(|&(_, c)| c == '*').is_some() => regex.push_str(".*"),
+            '*' => regex.push_str("[^/]*"),
+            '?' => regex.push_str("[^/]"),
+            _ => regex.push_str(&regex::escape(&pattern[start..start + token.len_utf8()])),
         }
     }
-
-    // Skip trailing stars in pattern
-    while p_idx < pattern.len() && pattern[p_idx] == b'*' {
-        p_idx += 1;
-    }
-
-    p_idx == pattern.len()
+    regex.push_str(r"\z");
+    Regex::new(&regex)
+        .map(|regex| regex.is_match(text))
+        .map_err(CLIError::BranchPattern)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     mod glob_match_tests {
-        use super::*;
+        fn glob_match(pattern: &str, text: &str) -> bool {
+            crate::branch::glob_match(pattern, text).unwrap()
+        }
 
         #[test]
         fn exact_match() {
@@ -202,7 +130,9 @@ mod tests {
     }
 
     mod matches_any_pattern_tests {
-        use super::*;
+        fn matches_any_pattern(branch: &str, patterns: &[String]) -> bool {
+            crate::branch::matches_any_pattern(branch, patterns).unwrap()
+        }
 
         #[test]
         fn empty_patterns_matches_all() {
@@ -236,29 +166,6 @@ mod tests {
         fn no_match() {
             let patterns = vec!["main".to_string(), "develop".to_string()];
             assert!(!matches_any_pattern("feature/login", &patterns));
-        }
-    }
-
-    mod get_current_branch_tests {
-        use super::*;
-
-        #[test]
-        fn returns_branch_for_current_repo() {
-            // This test assumes we're running in a git repo
-            let result = get_current_branch(None);
-            assert!(result.is_ok());
-            // Should return Some branch or None if detached
-            let branch = result.unwrap();
-            if let Some(name) = branch {
-                assert!(!name.is_empty());
-            }
-        }
-
-        #[test]
-        fn returns_error_for_nonexistent_path() {
-            let path = PathBuf::from("/nonexistent/path/to/repo");
-            let result = get_current_branch(Some(&path));
-            assert!(result.is_err());
         }
     }
 }

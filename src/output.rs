@@ -1,26 +1,8 @@
 //! Output formatting.
 
-use std::path::PathBuf;
+use std::path::Path;
 
-use crate::validation::{Severity, ValidationResult};
-
-enum CommitMessageStatus {
-    NeedsWork,
-    Acceptable,
-    Empty,
-}
-
-impl CommitMessageStatus {
-    fn from_validation_results(results: &[ValidationResult], total_commits: usize) -> Self {
-        if total_commits == 0 {
-            CommitMessageStatus::Empty
-        } else if results.is_empty() {
-            CommitMessageStatus::Acceptable
-        } else {
-            CommitMessageStatus::NeedsWork
-        }
-    }
-}
+use crate::{analysis::AnalysisReport, validation::Severity};
 
 fn severity_prefix(severity: Severity) -> &'static str {
     match severity {
@@ -46,117 +28,71 @@ fn sanitize_for_terminal(value: &str) -> String {
         .collect()
 }
 
-pub fn print_results(
-    validation_results: &[ValidationResult],
-    total_commits: usize,
-    analyzed_count: usize,
-    threshold: usize,
-    path: &Option<PathBuf>,
-) {
-    let status = CommitMessageStatus::from_validation_results(validation_results, total_commits);
-
-    match status {
-        CommitMessageStatus::Empty => {
-            println!("No commits found in repository.");
-        }
-        CommitMessageStatus::Acceptable => {
-            println!("Commit messages are adequately executed.");
-        }
-        CommitMessageStatus::NeedsWork => {
-            let path_display = path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| ".".to_string());
-            println!(
-                "Analyzed {} of {} total in {} (threshold: {} chars)\n",
-                pluralize(analyzed_count, "commit", "commits"),
-                total_commits,
-                path_display,
-                threshold
-            );
-
-            let mut total_errors = 0;
-            let mut total_warnings = 0;
-            for result in validation_results {
-                for finding in &result.findings {
-                    match finding.severity {
-                        Severity::Error => total_errors += 1,
-                        Severity::Warning => total_warnings += 1,
-                        _ => {}
-                    }
-                }
+pub fn print_results(report: &AnalysisReport, path: &Path) {
+    let analyzed_count = report.analyzed_count();
+    if analyzed_count == 0 {
+        println!(
+            "{}",
+            if report.total_commits != 0 {
+                "No commits analyzed."
+            } else if report.has_range {
+                "No commits found in range."
+            } else {
+                "No commits found in repository."
             }
+        );
+        return;
+    }
+    let results = report.results();
+    let issues = results.len();
+    if issues == 0 {
+        println!("Commit messages are adequately executed.");
+        return;
+    }
 
-            for result in validation_results {
-                println!(
-                    "Commit {} by {} <{}>",
-                    sanitize_for_terminal(result.commit.hash()),
-                    sanitize_for_terminal(result.commit.author_name()),
-                    sanitize_for_terminal(result.commit.author_email())
-                );
-                let subject = result.commit.subject();
-                let safe_subject = sanitize_for_terminal(subject);
-                println!("  Subject: \"{}\"", safe_subject);
-                for finding in &result.findings {
-                    println!(
-                        "  {} {}",
-                        severity_prefix(finding.severity),
-                        finding.validation
-                    );
-                    let suggestion = finding.validation.suggest(subject);
-                    let safe_suggestion = sanitize_for_terminal(&suggestion);
-                    println!("    → {}", safe_suggestion);
-                }
-                println!();
+    let path_display = sanitize_for_terminal(&path.to_string_lossy());
+    println!(
+        "Analyzed {} of {} total in {} (threshold: {} chars)\n",
+        pluralize(analyzed_count, "commit", "commits"),
+        report.total_commits,
+        path_display,
+        report.threshold
+    );
+
+    let mut total_errors = 0;
+    let mut total_warnings = 0;
+    for result in results {
+        println!(
+            "Commit {} by {} <{}>",
+            sanitize_for_terminal(result.commit.hash()),
+            sanitize_for_terminal(result.commit.author_name()),
+            sanitize_for_terminal(result.commit.author_email())
+        );
+        let subject = result.commit.subject();
+        let safe_subject = sanitize_for_terminal(subject);
+        println!("  Subject: \"{}\"", safe_subject);
+        for finding in result.findings {
+            match finding.severity {
+                Severity::Error => total_errors += 1,
+                Severity::Warning => total_warnings += 1,
+                _ => {}
             }
-
             println!(
-                "Summary: {} with issues ({}, {})",
-                pluralize(validation_results.len(), "commit", "commits"),
-                pluralize(total_errors, "error", "errors"),
-                pluralize(total_warnings, "warning", "warnings")
+                "  {} {}",
+                severity_prefix(finding.severity),
+                finding.validation
             );
+            let suggestion = finding.validation.suggest(subject);
+            let safe_suggestion = sanitize_for_terminal(&suggestion);
+            println!("    → {}", safe_suggestion);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::commit::Commit;
-    use crate::validation::{Finding, Validation};
-
-    fn create_test_commit(subject: &str) -> Commit {
-        Commit {
-            hash: "abc1234".to_string(),
-            author_name: "Author".to_string(),
-            author_email: "a@b.com".to_string(),
-            subject: subject.to_string(),
-        }
+        println!();
     }
 
-    #[test]
-    fn empty_when_no_commits() {
-        let results: Vec<ValidationResult> = vec![];
-        let status = CommitMessageStatus::from_validation_results(&results, 0);
-        assert!(matches!(status, CommitMessageStatus::Empty));
-    }
-
-    #[test]
-    fn acceptable_when_no_validation_failures() {
-        let results: Vec<ValidationResult> = vec![];
-        let status = CommitMessageStatus::from_validation_results(&results, 10);
-        assert!(matches!(status, CommitMessageStatus::Acceptable));
-    }
-
-    #[test]
-    fn needs_work_when_validation_failures_exist() {
-        let commit = create_test_commit("fix");
-        let results = vec![ValidationResult {
-            commit: &commit,
-            findings: vec![Finding::new(Validation::ShortCommit, Severity::Warning)],
-        }];
-        let status = CommitMessageStatus::from_validation_results(&results, 10);
-        assert!(matches!(status, CommitMessageStatus::NeedsWork));
-    }
+    println!(
+        "Summary: {} with issues ({}, {})",
+        pluralize(issues, "commit", "commits"),
+        pluralize(total_errors, "error", "errors"),
+        pluralize(total_warnings, "warning", "warnings")
+    );
 }

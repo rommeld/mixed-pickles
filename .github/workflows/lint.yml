@@ -52,9 +52,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Lint commit messages
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          cargo run --quiet -- \
-            --limit ${{ github.event_name == 'pull_request' && github.event.pull_request.commits || 1 }}
+          if [ -n "$PR_BASE" ]; then
+            cargo run --quiet -- --range "$PR_BASE..$PR_HEAD"
+          else
+            cargo run --quiet -- --limit 1
+          fi
