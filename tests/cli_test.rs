@@ -489,15 +489,14 @@ fn no_config_flag_is_accepted() {
 }
 
 #[test]
-fn config_flag_with_nonexistent_file_uses_defaults() {
-    let output = run_binary_with_args(&["--config", "/nonexistent/path.toml", "-l", "1"]);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Should still run (config file is optional)
-    assert!(
-        has_analyzing_header(&stdout) || stdout.contains("adequately executed"),
-        "Should run even with nonexistent config file, got: {}",
-        stdout
-    );
+fn config_flag_with_nonexistent_file_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("missing.toml");
+    let output = run_binary_with_args(&["--config", path.to_str().unwrap(), "-l", "1"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing.toml"), "{stderr}");
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

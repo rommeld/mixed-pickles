@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use crate::validation::{Validation, ValidationConfig, validate_commit};
 
 /// A git commit with its metadata.
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 #[derive(Debug, Clone)]
 pub struct Commit {
     pub(crate) hash: String,

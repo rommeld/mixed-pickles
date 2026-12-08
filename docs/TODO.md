@@ -1,5 +1,5 @@
 # TODO
 
-- [ ] Add dedicated tests for NUL-delimited git log parsing edge cases
+- [x] Test NUL-delimited git log parsing with empty subjects
 - [ ] Add tests for terminal-output sanitization of control characters
-- [ ] Add integration test coverage for branch-filter behavior in detached HEAD vs git failures
+- [x] Test detached HEAD, explicit ranges, and invalid revisions

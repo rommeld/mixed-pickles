@@ -1,10 +1,8 @@
 use std::process::Command;
 
 pub fn run_binary_with_args(args: &[&str]) -> std::process::Output {
-    let mut cmd_args = vec!["run", "--quiet", "--"];
-    cmd_args.extend(args);
-    Command::new("cargo")
-        .args(&cmd_args)
+    Command::new(env!("CARGO_BIN_EXE_mixed-pickles"))
+        .args(args)
         .output()
         .expect("Failed to execute command")
 }

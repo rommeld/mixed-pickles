@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use pyo3::prelude::*;
 use regex::Regex;
 
-use crate::config::{ConfigError, SeverityConfig, ToolConfig};
+use crate::config::{ConfigError, ConfigFile, SeverityConfig, ToolConfig, load_config};
 
 static REFERENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(#\d+|gh-\d+|[A-Z]{2,}-\d+)").expect("Invalid reference regex")
@@ -35,7 +35,7 @@ static NON_IMPERATIVE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Validation types for commit analysis.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Validation {
     /// Commit message is too short.
@@ -124,7 +124,7 @@ impl FromStr for Validation {
 }
 
 /// Severity level for validation findings.
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
@@ -195,7 +195,7 @@ impl Finding {
 }
 
 /// Configure which validations run and their severity levels.
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Debug, Clone)]
 pub struct ValidationConfig {
     severities: HashMap<Validation, Severity>,
@@ -215,6 +215,8 @@ pub struct ValidationConfig {
     pub check_imperative: bool,
     #[pyo3(get, set)]
     pub branches: Vec<String>,
+    #[pyo3(get, set)]
+    pub strict: bool,
 }
 
 impl Default for ValidationConfig {
@@ -236,6 +238,7 @@ impl Default for ValidationConfig {
             check_wip: true,
             check_imperative: true,
             branches: Vec::new(),
+            strict: false,
         }
     }
 }
@@ -243,6 +246,14 @@ impl Default for ValidationConfig {
 impl ValidationConfig {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn load(file: Option<ConfigFile>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+        if let Some(file) = file {
+            config.apply_file_config(&load_config(&file)?)?;
+        }
+        Ok(config)
     }
 
     pub fn with_threshold(threshold: usize) -> Self {
@@ -351,6 +362,9 @@ impl ValidationConfig {
         if let Some(threshold) = config.threshold {
             self.threshold = threshold;
         }
+        if let Some(strict) = config.strict {
+            self.strict = strict;
+        }
 
         for name in &config.disable {
             self.disable_validation(name)?;
@@ -423,6 +437,7 @@ impl ValidationConfig {
     ///     check_wip: Check for WIP/fixup commits (default: True)
     ///     check_imperative: Check for imperative mood (default: True)
     ///     branches: Branch patterns to filter validation (default: empty = all branches)
+    ///     strict: Treat warnings as errors (default: False)
     #[new]
     #[pyo3(signature = (
         threshold=30,
@@ -432,7 +447,8 @@ impl ValidationConfig {
         check_vague_language=true,
         check_wip=true,
         check_imperative=true,
-        branches=None
+        branches=None,
+        strict=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -444,6 +460,7 @@ impl ValidationConfig {
         check_wip: bool,
         check_imperative: bool,
         branches: Option<Vec<String>>,
+        strict: bool,
     ) -> Self {
         Self {
             threshold,
@@ -454,6 +471,7 @@ impl ValidationConfig {
             check_wip,
             check_imperative,
             branches: branches.unwrap_or_default(),
+            strict,
             ..Default::default()
         }
     }
@@ -482,25 +500,8 @@ impl ValidationConfig {
     ///     RuntimeError: If the file cannot be read or parsed
     #[staticmethod]
     fn from_file(path: String) -> PyResult<Self> {
-        use crate::config::{ConfigFile, load_config};
-        use std::path::PathBuf;
-
-        let path_buf = PathBuf::from(&path);
-        let config_file = if path.ends_with("pyproject.toml") {
-            ConfigFile::PyProjectToml(path_buf)
-        } else {
-            ConfigFile::Dedicated(path_buf)
-        };
-
-        let file_config = load_config(&config_file)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-
-        let mut config = Self::default();
-        config
-            .apply_file_config(&file_config)
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-
-        Ok(config)
+        Self::load(Some(ConfigFile::from_path(path.into())))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Discover and load configuration from a directory.
@@ -519,7 +520,7 @@ impl ValidationConfig {
     #[staticmethod]
     #[pyo3(signature = (path=None))]
     fn discover(path: Option<String>) -> PyResult<Self> {
-        use crate::config::{find_config_file, load_config};
+        use crate::config::find_config_file;
         use std::path::Path;
 
         let start_dir = path
@@ -527,29 +528,21 @@ impl ValidationConfig {
             .map(|p| Path::new(p.as_str()))
             .unwrap_or(Path::new("."));
 
-        let mut config = Self::default();
-
-        if let Some(config_file) = find_config_file(start_dir) {
-            let file_config = load_config(&config_file)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-            config
-                .apply_file_config(&file_config)
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        }
-
-        Ok(config)
+        Self::load(find_config_file(start_dir))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "ValidationConfig(threshold={}, require_issue_ref={}, require_conventional_format={}, check_vague_language={}, check_wip={}, check_imperative={}, branches={:?})",
+            "ValidationConfig(threshold={}, require_issue_ref={}, require_conventional_format={}, check_vague_language={}, check_wip={}, check_imperative={}, branches={:?}, strict={})",
             self.threshold,
             self.require_issue_ref,
             self.require_conventional_format,
             self.check_vague_language,
             self.check_wip,
             self.check_imperative,
-            self.branches
+            self.branches,
+            self.strict
         )
     }
 }
@@ -837,29 +830,23 @@ fn check_imperative(subject: &str, config: &ValidationConfig) -> Option<Finding>
 use crate::commit::Commit;
 
 /// Validate a commit against enabled checks.
-///
-/// Priority rules:
-/// - WIP suppresses ShortCommit and VagueLanguage
-/// - ShortCommit suppresses NonImperative
 pub fn validate_commit(commit: &Commit, config: &ValidationConfig) -> Vec<Finding> {
     let mut findings = Vec::new();
     let subject = &commit.subject;
 
-    let is_wip = config.check_wip && is_wip_commit(subject);
-    if is_wip && let Some(f) = check_wip(subject, config) {
+    if config.check_wip
+        && let Some(f) = check_wip(subject, config)
+    {
         findings.push(f);
     }
 
-    let is_short = !is_wip && subject.len() <= config.threshold;
-    if !is_wip {
-        if let Some(f) = check_short(subject, config) {
-            findings.push(f);
-        }
-        if config.check_vague_language
-            && let Some(f) = check_vague(subject, config)
-        {
-            findings.push(f);
-        }
+    if let Some(f) = check_short(subject, config) {
+        findings.push(f);
+    }
+    if config.check_vague_language
+        && let Some(f) = check_vague(subject, config)
+    {
+        findings.push(f);
     }
 
     if config.require_issue_ref
@@ -875,7 +862,6 @@ pub fn validate_commit(commit: &Commit, config: &ValidationConfig) -> Vec<Findin
     }
 
     if config.check_imperative
-        && !is_short
         && let Some(f) = check_imperative(subject, config)
     {
         findings.push(f);
@@ -884,36 +870,30 @@ pub fn validate_commit(commit: &Commit, config: &ValidationConfig) -> Vec<Findin
     findings
 }
 
-/// A commit paired with its validation findings.
-#[derive(Debug)]
-pub struct ValidationResult<'a> {
-    pub commit: &'a Commit,
+/// Findings for a commit at a specific position in the scan.
+pub(crate) struct CommitFindings {
+    pub index: usize,
     pub findings: Vec<Finding>,
 }
 
-impl<'a> ValidationResult<'a> {
-    pub fn has_errors(&self) -> bool {
-        self.findings.iter().any(|f| f.severity == Severity::Error)
-    }
-
-    pub fn has_warnings(&self) -> bool {
-        self.findings
-            .iter()
-            .any(|f| f.severity == Severity::Warning)
-    }
-}
-
-pub fn validate_commits<'a>(
-    commits: &'a [Commit],
+pub(crate) fn validate_commits(
+    commits: &[Commit],
     config: &ValidationConfig,
-) -> Vec<ValidationResult<'a>> {
+) -> Vec<CommitFindings> {
     commits
         .iter()
-        .map(|commit| ValidationResult {
-            commit,
-            findings: validate_commit(commit, config),
+        .enumerate()
+        .filter_map(|(index, commit)| {
+            let mut findings = validate_commit(commit, config);
+            if config.strict {
+                for finding in &mut findings {
+                    if finding.severity == Severity::Warning {
+                        finding.severity = Severity::Error;
+                    }
+                }
+            }
+            (!findings.is_empty()).then_some(CommitFindings { index, findings })
         })
-        .filter(|result| !result.findings.is_empty())
         .collect()
 }
 
@@ -1274,7 +1254,7 @@ mod tests {
             ValidationConfig::with_threshold(threshold)
         }
 
-        fn has_validation(result: &ValidationResult, validation: Validation) -> bool {
+        fn has_validation(result: &CommitFindings, validation: Validation) -> bool {
             result.findings.iter().any(|f| f.validation == validation)
         }
 
@@ -1461,9 +1441,9 @@ mod tests {
             assert!(wip_finding.is_some());
             assert_eq!(wip_finding.unwrap().severity, Severity::Error);
 
-            // WIP commits suppress ShortCommit check (priority rule)
+            // WIP commits are also checked for length.
             assert!(
-                !wip_findings
+                wip_findings
                     .iter()
                     .any(|f| f.validation == Validation::ShortCommit)
             );

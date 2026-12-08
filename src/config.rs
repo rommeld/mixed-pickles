@@ -6,8 +6,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("failed to read config file: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("failed to read config file '{}': {}", .0.display(), .1)]
+    Io(PathBuf, #[source] std::io::Error),
 
     #[error("invalid TOML syntax: {0}")]
     Parse(#[from] toml::de::Error),
@@ -73,6 +73,16 @@ pub enum ConfigFile {
     Dedicated(PathBuf),
 }
 
+impl ConfigFile {
+    pub fn from_path(path: PathBuf) -> Self {
+        if path.file_name().is_some_and(|name| name == PYPROJECT_TOML) {
+            Self::PyProjectToml(path)
+        } else {
+            Self::Dedicated(path)
+        }
+    }
+}
+
 impl AsRef<Path> for ConfigFile {
     fn as_ref(&self) -> &Path {
         match self {
@@ -106,20 +116,18 @@ pub fn find_config_file(start_dir: &Path) -> Option<ConfigFile> {
 /// Load configuration from a config file.
 /// Handles both pyproject.toml and dedicated .mixed-pickles.toml formats.
 pub fn load_config(config_file: &ConfigFile) -> Result<ToolConfig, ConfigError> {
+    let path = config_file.as_ref();
+    let content = std::fs::read_to_string(path)
+        .map_err(|error| ConfigError::Io(path.to_path_buf(), error))?;
     match config_file {
-        ConfigFile::PyProjectToml(path) => {
-            let content = std::fs::read_to_string(path)?;
+        ConfigFile::PyProjectToml(_) => {
             let pyproject: PyProjectToml = toml::from_str(&content)?;
             Ok(pyproject
                 .tool
                 .and_then(|t| t.mixed_pickles)
                 .unwrap_or_default())
         }
-        ConfigFile::Dedicated(path) => {
-            let content = std::fs::read_to_string(path)?;
-            let config: ToolConfig = toml::from_str(&content)?;
-            Ok(config)
-        }
+        ConfigFile::Dedicated(_) => Ok(toml::from_str(&content)?),
     }
 }
 
@@ -461,7 +469,7 @@ name = "test"
         let result = load_config(&config_file);
 
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ConfigError::Io(_)));
+        assert!(matches!(result.unwrap_err(), ConfigError::Io(_, _)));
     }
 
     #[test]
