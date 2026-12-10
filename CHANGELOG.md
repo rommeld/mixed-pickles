@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
 ### Added
 
 - Check a specific Git range with `--range BASE..TIP` or Python's `range=` argument, even on a detached HEAD.
@@ -15,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Handle empty commit subjects, empty repositories, and repository subdirectories.
 - Match branch names consistently when tags share their names or glob patterns contain Unicode.
 - Restore the Clippy gate after the PyO3 upgrade and call the PyPI workflow from the release job.
+- Reject release tags that do not match the package version before building PyPI distributions.
 
 ## [0.3.0] - 2026-01-03
 
